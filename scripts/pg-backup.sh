@@ -3,15 +3,23 @@ set -euo pipefail
 
 BACKUP_INTERVAL_SECONDS="${BACKUP_INTERVAL_SECONDS:-86400}"
 
-# Writes a single backup to the given filename. Exits non-zero on failure so
-# the caller can clean up the partial file.
-run_backup() {
+# Publish only a complete, readable plain-format pg_dump. Explicitly check
+# failures because Bash suppresses errexit inside a function used by "if".
+run_backup() (
 	local filename="$1"
+	local temporary
+	temporary=$(mktemp "${filename}.partial.XXXXXXXX") || return 1
+	trap 'rm -f -- "$temporary"' EXIT
 
 	echo "[pg-backup] Starting backup: ${filename}"
-	pg_dump | gzip >"${filename}"
+	pg_dump | gzip >"$temporary" || return 1
+	gzip -dc -- "$temporary" | tail -c 4096 | grep -Fx -- '-- PostgreSQL database dump complete' >/dev/null || return 1
+
+	# Both paths are on the backup volume. A concurrent run cannot overwrite
+	# a good archive even if it chooses the same timestamp.
+	ln -T -- "$temporary" "$filename" || return 1
 	echo "[pg-backup] Backup complete: ${filename}"
-}
+)
 
 prune_backups() {
 	# Collect all backup files sorted by name (oldest first, since filenames are
@@ -110,17 +118,17 @@ attempt_backup() {
 	timestamp=$(date -u +"%Y-%m-%dT%H-%M-%S")
 	local filename="/backups/stavrobot-${timestamp}.sql.gz"
 
-	if ! run_backup "${filename}"; then
-		echo "[pg-backup] ERROR: Backup failed; removing partial file if present"
-		rm -f "${filename}"
+	if run_backup "${filename}"; then
+		prune_backups
+	else
+		echo "[pg-backup] ERROR: Backup failed: ${filename}" >&2
 	fi
-
-	prune_backups
 }
 
-attempt_backup
-
-while true; do
-	sleep "${BACKUP_INTERVAL_SECONDS}"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 	attempt_backup
-done
+	while true; do
+		sleep "${BACKUP_INTERVAL_SECONDS}"
+		attempt_backup
+	done
+fi
