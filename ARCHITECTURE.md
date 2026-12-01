@@ -9,15 +9,22 @@ arbitrary scripts in isolated Unix user accounts.
 
 ## Containers (docker-compose.yml)
 
-| Service | Image / Build | Port | Role |
-|---|---|---|---|
-| `postgres` | `pgvector/pgvector:pg17` | internal | Primary database (with pgvector extension) |
-| `app` | `./Dockerfile` | 10567→3000 | Main HTTP server + LLM agent |
-| `plugin-runner` | `./plugin-runner` | internal:3003 | Executes plugin scripts |
-| `coder` | `./coder` | internal:3002 | Runs `claude -p` for plugin authoring (optional, `coder` profile) |
-| `python-runner` | `./python-runner` | internal | Executes Python snippets |
-| `pg-backup` | `pgvector/pgvector:pg17` | — | Hourly pg_dump to `./data/db-backups` |
-| `signal-bridge` | `./signal-bridge` | internal:8081 | Signal protocol bridge (optional profile) |
+| Service | Image / Build | Port | Networks | Role |
+|---|---|---|---|---|
+| `postgres` | `pgvector/pgvector:pg17` | internal | `database` | Primary database (with pgvector extension) |
+| `app` | `./Dockerfile` | 10567→3000 | `default`, `database` | Main HTTP server + LLM agent |
+| `plugin-runner` | `./plugin-runner` | internal:3003 | `default` | Executes plugin scripts |
+| `coder` | `./coder` | internal:3002 | `default` | Runs `claude -p` for plugin authoring (optional, `coder` profile) |
+| `python-runner` | `./python-runner` | internal | `default` | Executes Python snippets |
+| `pg-backup` | `pgvector/pgvector:pg17` | — | `database` | Hourly pg_dump to `./data/db-backups` |
+| `signal-bridge` | `./signal-bridge` | internal:8081 | `default` | Signal protocol bridge (optional profile) |
+
+`postgres` is only on the `database` network, and only `app` and `pg-backup` join it.
+The containers that run untrusted code (`python-runner`, `plugin-runner`, `coder`) and
+`signal-bridge` are only on the default network, so they cannot resolve or connect to
+the database. `app` joins both networks, so it can still reach the runners by service
+name. The `database` network is `internal: true`, so it has no route to the internet;
+neither `postgres` nor `pg-backup` needs one.
 
 The app mounts `./data/main` read-write at `/app/config` so its configuration editor can
 update `config.toml`. `plugin-runner`, `coder`, `signal-bridge`, and `python-runner`
@@ -34,7 +41,8 @@ External caller (Telegram / Signal / WhatsApp / email / Pebble Index / CLI)
   → request handler  (src/index.ts)
   → enqueueMessage  (src/queue.ts)
   → processQueue  (single-threaded, serialises all turns)
-  → resolveTargetAgent  (allowlist + interlocutor lookup)
+  → resolveTargetAgent  (allowlist + interlocutor lookup + mentions-only gate)
+  → startTypingIndicator  (src/typing.ts, stopped in a finally around the attempt)
   → handlePrompt  (src/agent/index.ts)
   → Agent.prompt  (@earendil-works/pi-agent-core)
   → tool callbacks (execute_sql, manage_plugins, run_plugin_tool, …)
@@ -47,9 +55,9 @@ Webhook handlers acknowledge the request before their queued message is processe
 handler validates the request and submits it through `enqueueMessage` once, then returns
 `202 {"accepted":true}` without awaiting the turn. When the field is omitted or `false`,
 the caller waits for the normal response string. The async path does not bypass the
-queue, so its serialization, routing, `/stop`, and owner-steering behavior remain the
-same. A present non-boolean `async` value is rejected before raw file attachments are
-written.
+queue, so its serialization, routing, owner-only `/stop`, and owner-steering behavior
+remain the same. A present non-boolean `async` value is rejected before raw file
+attachments are written.
 
 `POST /chat` also accepts two optional fields that channels may supply:
 `participant` (`{ id, name }`, the individual who sent a group message) and
@@ -60,11 +68,34 @@ when the participant id matches an owner identity. `senderLabel` is used only to
 rejected senders in the buffer below; it never overrides the Sender line, which is the
 owner-controlled interlocutor display name.
 
+`POST /chat` also accepts an optional boolean `addressedToBot`, which a channel sets when
+the message mentions the bot or replies to one of its messages. Only a literal `true`
+counts; absent or any other value means the message does not address the bot. It feeds
+the mentions-only gate described below. The Telegram channel sets it when a message
+mentions the bot by username or replies to one of the bot's messages.
+
+On Telegram, a message that replies to another gets a one-line
+`[In reply to <author>: "<quoted text>"]` prefix added to its text before it reaches the
+agent, except when the message has no text of its own or its text starts with `/`.
+Attachment-only replies stay textless so the attachment survives steering, and commands
+must keep their exact text. The quoted text has whitespace runs collapsed to one space
+and is truncated at 300 code points; the author reads `you` when the bot wrote the
+replied-to message and `unknown` when it cannot be resolved. A forum topic's
+topic-creation service message is not treated as a reply.
+
 Group messages are routed by the group's channel ID, carried in `sender`: a Telegram group
 uses its negative chat ID and a Signal group uses its group ID. The allowlist and the
 interlocutor lookup match against that ID, so a group is a first-class interlocutor rather
 than a collection of its members. The `Participant` line names the individual member who
 sent the message within the group.
+
+An interlocutor with `mentions_only` set drops messages that do not address the bot. The
+gate runs in `resolveTargetAgent` after the interlocutor lookup and only applies to
+`signal` and `telegram`, the channels that can report a mention; on every other source
+the flag has no effect, because those channels cannot detect a mention and the flag would
+drop everything. Dropped messages are not recorded as rejected senders and log a single
+text-free info line instead of the warn-level unresolved-target line. Owner direct chats
+return earlier in `resolveTargetAgent`, so the flag does not affect them.
 
 Owner messages arriving while a turn is in progress are **steered** into the running
 turn via `Agent.steer()` rather than queued. Non-owner messages are always queued.
@@ -74,6 +105,24 @@ boolean flag. It is strictly single-threaded — only one `handlePrompt` call ru
 time. `handlePrompt` additionally enforces this with a module-level `handlePromptInProgress`
 flag that throws if re-entered, turning any future queue re-entrancy bug into a loud
 failure instead of silent state corruption.
+
+While a turn runs, the chat that triggered it shows a typing indicator (`src/typing.ts`),
+started after routing succeeds (so dropped messages never show it) and stopped in a
+`finally` around that single attempt, which clears it on success, error, `/stop` abort and
+before the 30 s retry sleep. It only applies to `telegram`, `signal` and `whatsapp`
+entries that have a sender; a group message shows it only when the message addresses the
+bot (`addressedToBot`), since unaddressed group chatter is not answered. Every other
+source (cron, email, cli, agent, plugins) gets nothing. Telegram refreshes `sendChatAction
+action=typing` every 4 s and clears the timer on stop, because the client hides the
+indicator itself. Signal refreshes `POST /typing` on the bridge every 10 s and sends
+`{ stop: true }` on stop. WhatsApp sends `sendPresenceUpdate('composing', jid)` every
+10 s and `'paused'` on stop, skipping silently when the socket is not connected. The
+indicator calls are fire-and-forget: failures are logged at warn level and never fail,
+delay or retry the turn. Every show and clear goes through one module-level serial
+promise chain, so a slow show cannot land after a later clear and each turn's clear runs
+before the next turn's show; refresh ticks are skipped while a show is still pending and
+queued shows are skipped once the indicator is stopped. Telegram and Signal HTTP calls
+are bounded by a 5 s timeout so a stuck request cannot stall the chain.
 
 Retries: up to 3 attempts with a 30-second delay between them. A turn that fails *before*
 any message beyond the initial user row is persisted is retried normally. A turn that
@@ -141,9 +190,10 @@ After seeding, the ID is cached in a module-level variable and exposed via
 `getMainAgentId()` (also in `src/database.ts`). All routing, permission checks, and
 user-facing strings use `getMainAgentId()` rather than the literal `1`. The only places
 the literal `1` appears are the seed INSERT itself (`src/database.ts`) and the baseline
-migration's `memories`/`scratchpad` `agent_id` backfill, which runs before `seedOwner()`
-and therefore cannot call `getMainAgentId()`. Because that migration may run on a database
-that has memory or scratchpad rows but no agents yet, it inserts the same main agent row
+migration's `memories`/`scratchpad`/`cron_entries` `agent_id` backfill, which runs
+before `seedOwner()` and therefore cannot call `getMainAgentId()`. Because that migration
+may run on a database that has memory, scratchpad, or cron rows but no agents yet, it
+inserts the same main agent row
 first (`ON CONFLICT (id) DO NOTHING`) so the backfill satisfies the foreign key; the
 `seedOwner()` upsert still sets the final values. Because explicit IDs do not advance the
 `agents.id` sequence, `seedOwner()` then calls `setval` to move the sequence to
@@ -166,6 +216,10 @@ Subagents never get `send_agent_message`, even if `allowed_tools` lists it. They
 to the main agent through their final text response (see "Subagent reports" below).
 `manage_knowledge` is always granted to every subagent in full, regardless of
 `allowed_tools`, so each agent can keep private memories and a scratchpad.
+`manage_cron` can be granted through `allowed_tools`; a subagent can then only create,
+list, update, and delete its own cron entries. Ownership is taken from the turn context,
+so passing `agent_id` is rejected for subagents. Only the main agent sees all entries and
+can create or reassign an entry for any agent.
 
 ### Subagent reports
 When a subagent turn ends successfully, `processQueue` (`src/queue.ts`) forwards the
@@ -318,6 +372,26 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   retries the init. Async init failures are reported through the callback and do not
   roll back the checkout.
 
+### Plugin config schema
+- A manifest's `config` entry may set `type`: `secret` (the default), `text`,
+  `boolean`, `number`, or `select`. A `select` needs a non-empty `options` array of
+  strings. `"secret": false` is the legacy spelling of `text`, and an explicit `type`
+  wins over it.
+- `resolveConfigSchema`/`resolveConfigField` in `bundle-registry.ts` are the single
+  source of truth for the effective type. An unknown `type`, or a `select` without
+  usable options, falls back to `secret` and logs a `console.warn` naming the plugin
+  and key, so a malformed manifest never fails install or update.
+- `GET /bundles/<name>/config` returns the resolved schema (`description`, `required`,
+  `type`, and `options` for selects; no separate `secret` flag, because `type` is the
+  single source of truth) alongside the raw values. `POST /configure` validates
+  provided values against the resolved type: booleans must be JSON booleans, numbers
+  finite JSON numbers, and select values one of the declared options. Rejections
+  return 400 naming the key and the expected type, never the rejected value.
+- Secret and text values are not type-checked, because the MCP plugin's `server` key
+  is a secret field that legitimately accepts either an object or a JSON string.
+- Manifest `default` values are not validated, and existing `config.json` values are
+  not converted.
+
 ### MCP plugins
 - A plugin can wrap an MCP (Model Context Protocol) server instead of scripts: its
   `manifest.json` declares `"type": "mcp"`, and its tools come from the live server, not
@@ -364,11 +438,19 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 - `config.json` is never returned to the LLM agent; only key presence/absence is
   reported. The `permissions` key in `config.json` is set via the web UI only.
 - The app's plugin config proxy (`GET /api/settings/plugins/<name>/config`) likewise
-  never returns config values to the browser: it rewrites the plugin-runner response to
-  `{ schema, set }`, where `schema` holds only each key's description/required flag
-  (manifest defaults are stripped) and `set` is a boolean per key. Saving still goes
-  through `POST /configure`, which accepts values and merges them server-side.
+  never returns secret config values to the browser: it rewrites the plugin-runner
+  response to `{ schema, set, values }`, where `schema` holds only each key's
+  description/required/type (`options` too for selects; manifest defaults are
+  stripped), `set` is a boolean per key, and `values` holds saved values only for
+  non-secret types. An unknown or malformed type is treated as secret. Saving still
+  goes through `POST /configure`, which accepts values and merges them server-side.
 - The Docker socket is never mounted into any container.
+- Only `app` and `pg-backup` join the `database` network, which is `internal: true`.
+  `postgres` is attached to that network alone, so the containers that run untrusted
+  code (`python-runner`, `plugin-runner`, `coder`) cannot resolve the `postgres` hostname
+  or open a connection to it, even though they share the default network with `app`.
+  `pg-backup` needs the database to dump it; nothing else that runs LLM-controlled code
+  does.
 
 ### Tool execution (sync)
 - `plugin-runner` receives `POST /bundles/<plugin>/tools/<tool>/run` with JSON body.
@@ -377,21 +459,35 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   call numbered (1-based). A failed call does not stop the rest of the batch.
   File-type parameters are resolved per item. Arrays are rejected for async tools; empty
   arrays return an error.
-- Each run gets a fresh `/tmp/stavrobot-run-<uuid>/` directory, owned by the plugin
-  user and mode 700, so overlapping runs of the same plugin cannot interfere.
-- Parameters of type `"file"` are base64-decoded from the request and materialised into
-  that run directory before the script runs. Its path is passed to the script as
-  `STAVROBOT_TEMP_DIR`.
+- Each run gets a fresh `/tmp/stavrobot-run-<uuid>/` directory with a root-owned,
+  mode 0711 parent and plugin-user-owned, mode 0700 `input/` and `output/`
+  subdirectories. The parent is not owned by the plugin, so the plugin cannot
+  rename the subdirectories or replace them with symlinks for the root runner to
+  follow. Random names keep overlapping runs of the same plugin from colliding;
+  they are not a security boundary between those runs, which share a Unix user.
+- Parameters of type `"file"` are base64-decoded from the request and materialised by
+  the root runner into the run's `input/` directory before the script runs. The input
+  directory stays root-owned until every file is written, then it and its files are
+  chowned to the plugin user, so a leftover plugin process cannot plant symlinks for
+  the runner to follow. The materialised path is passed to the script as the parameter
+  value.
+- The script environment names the run directories as `STAVROBOT_INPUT_DIR` and
+  `STAVROBOT_OUTPUT_DIR`. `STAVROBOT_TEMP_DIR` is a deprecated alias for the output
+  directory, kept permanently so existing plugins that read it keep working.
 - The script receives all parameters as JSON on stdin.
 - stdout is captured and returned as `{ success: true, output: … }`.
-- Files written to the run directory by the script are base64-encoded and returned in
-  `{ files: [{ filename, data }] }`.
+- Files written to the run's `output/` directory by the script (top-level only) are
+  base64-encoded and returned in `{ files: [{ filename, data }] }`. Input files are not
+  scanned, so they are never returned as outputs or counted against the limit. Each
+  output entry is opened with `O_NOFOLLOW` and must be a regular file, so a symlink
+  planted by the plugin cannot redirect the root runner outside the run; other entry
+  types are skipped with a warning.
 - The run directory is deleted after the run, including on every early-return and error
   path. Leftover `/tmp/stavrobot-run-*` directories from a crashed process are removed
   at plugin-runner startup.
 - Older runner versions used a shared `/tmp/<plugin>/` directory. After each run, if
-  that legacy directory contains files, the runner logs a warning and deletes it
-  without transporting those files.
+  that legacy directory contains files, the runner logs a warning pointing at
+  `STAVROBOT_OUTPUT_DIR` and deletes it without transporting those files.
 - On the main app side, files returned by a run are written to a fresh
   `/tmp/stavrobot-temp/output-<uuid>/` directory (one per call; in a batch, one per item,
   and only when the call returned files). Nothing is cleared at call start, so files from
@@ -424,10 +520,10 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 | `memories` | Per-agent always-injected knowledge (agent_id FK; short facts, full text in system prompt every turn) |
 | `compactions` | Summarised history snapshots (up_to_message_id boundary); only the latest row per agent is retained |
 | `scratchpad` | Per-agent on-demand knowledge (agent_id FK; title injected, body fetched on read via manage_knowledge) |
-| `cron_entries` | Scheduled entries (cron expression or one-shot fire_at) |
+| `cron_entries` | Per-agent scheduled entries (agent_id FK; cron expression or one-shot fire_at). Fired entries are routed to their owning agent. |
 | `pages` | LLM-authored pages (path, mimetype, data BYTEA, is_public, queries JSONB, mutations JSONB, version INTEGER); append-only versioning — each update inserts a new row; empty `data` is a tombstone |
 | `agents` | Subagent definitions (name, system_prompt, allowed_tools TEXT[], allowed_plugins TEXT[]) |
-| `interlocutors` | Contact records (display_name, owner bool, enabled bool, agent_id FK) |
+| `interlocutors` | Contact records (display_name, owner bool, enabled bool, mentions_only bool, agent_id FK) |
 | `interlocutor_identities` | Per-channel identifiers (service, identifier; nullable for soft-delete) |
 | `message_embeddings` | OpenAI vector embeddings for semantic search (vector(1536)) |
 
@@ -643,10 +739,12 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
 | `"agent"` | Main agent to subagent message, or a forwarded subagent final response |
 | `"upload"` | File upload trigger |
 
-Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) always route to the
-main agent. External sources (`signal`, `telegram`, `whatsapp`, `email`) go through
-allowlist + interlocutor lookup to determine the target agent. The Basic-authenticated
-`pebble-index` source routes directly to the main agent without those gates.
+Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) route to the main agent
+by default. Cron entries carry an explicit target agent (the entry's owner), so a fired
+entry goes to that agent instead. External sources (`signal`, `telegram`, `whatsapp`,
+`email`) go through allowlist + interlocutor lookup to determine the target agent. The
+Basic-authenticated `pebble-index` source routes directly to the main agent without those
+gates.
 
 ---
 
@@ -663,11 +761,26 @@ group, the sender is the individual's phone number or, when no phone number is p
 (e.g. phone number privacy is enabled), their UUID; `senderLabel` is the profile name.
 Messages with neither text nor attachments are skipped.
 
+The bridge sets `addressedToBot` when a mention or the quoted author matches the event's
+`account`, which is the bot's own number. Each mention placeholder (`U+FFFC`) in the text
+is replaced with `@<name>`, using the mention's name, number, or UUID in that order, and
+the bot's own mention becomes `@you`. When `dataMessage.quote.text` is non-empty, one line
+`[In reply to <author>: "<quoted text>"]` is prepended to the message text, with each run
+of whitespace collapsed to one space, the result trimmed, and the quote cut at 300 code
+points with an ellipsis; `<author>` is `you` when the bot wrote the quoted message and
+`unknown` when no author field is present. The line is not added to a message with no text
+of its own, because the queue would steer the synthesized text and drop the attachment,
+nor to a message whose own text starts with `/`, so commands still match. Message text and
+the agent response are logged by length only.
+
 Outbound: `POST /send` accepts `{ recipient, message?, attachment?, attachmentFilename? }`.
 A recipient that is an E.164 phone number (`+` followed by digits) or a UUID is addressed
 with signal-cli's `recipient` list; anything else is treated as a base64 group ID and
-addressed with the `groupId` parameter. `POST /challenge` supplies a captcha token when
-Signal rate-limits the account.
+addressed with the `groupId` parameter. `POST /typing` accepts `{ recipient, stop? }` and
+calls signal-cli's `sendTyping` with the same recipient classification, passing `stop` to
+clear the indicator. The bridge server stays single-threaded, so the `sendTyping` call
+uses a 3 s connection timeout to keep a slow typing request from delaying `/send`.
+`POST /challenge` supplies a captcha token when Signal rate-limits the account.
 
 ---
 
@@ -679,6 +792,7 @@ Signal rate-limits the account.
 | `src/pebble-index.ts` | Pebble Index multipart ring webhook handler |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
 | `src/queue.ts` | Single-threaded message queue, routing, steering logic, retry |
+| `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |
 | `src/database.ts` | All SQL queries, schema init, migrations |
 | `src/config.ts` | Config loading and validation; loads prompt files |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
@@ -697,7 +811,7 @@ Signal rate-limits the account.
 | `plugin-runner/src/index.ts` | Plugin HTTP server (all logic in one file) |
 | `plugin-runner/src/mcp-client.ts` | MCP client: spec validation, connections, cached tool list, call translation |
 | `coder/server.py` | Coder HTTP server, `claude -p` subprocess management |
-| `signal-bridge/bridge.py` | Signal bridge: signal-cli event handling, `/send`, `/challenge` |
+| `signal-bridge/bridge.py` | Signal bridge: signal-cli event handling, `/send`, `/typing`, `/challenge` |
 
 ---
 
@@ -713,7 +827,7 @@ The `coder` container wraps the `claude` headless CLI binary. It:
 6. Copies refreshed credentials back and cleans up.
 7. Posts the result to `app:3000/chat` with `source: "coder"`.
 
-Authentication is selected from the `[coder]` section only. With no `[coder].apiKey`/`[coder].baseUrl` the coder uses the subscription OAuth credentials described above. When both are set, it passes them to `claude` as `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` and skips the credentials copy. Setting only one of the two is a startup error, and the top-level `apiKey`/`baseUrl` never affect the coder.
+Authentication is selected from the `[coder]` section only. With no `[coder].apiKey`/`[coder].baseUrl` the coder uses the subscription OAuth credentials described above. When both are set, it passes them to `claude` as `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` and skips the credentials copy. Setting only one of the two is a startup error, and the top-level `apiKey`/`baseUrl` never affect the coder. When `[coder].oauthToken` is set (a long-lived token from `claude setup-token`), it passes it as `CLAUDE_CODE_OAUTH_TOKEN` and also skips the credentials copy. Setting both `oauthToken` and `apiKey`/`baseUrl` is a startup error.
 
 A background thread runs `claude update` as the coder user (uid/gid 9999) at startup
 and every 24 hours, keeping the CLI current; the native installer swaps versions

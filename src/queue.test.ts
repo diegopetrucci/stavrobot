@@ -23,12 +23,15 @@ vi.mock("./agent/index.js", () => ({
 }));
 vi.mock("./signal.js", () => ({
   sendSignalMessage: vi.fn(),
+  sendSignalTyping: vi.fn(),
 }));
 vi.mock("./telegram-api.js", () => ({
   sendTelegramMessage: vi.fn(),
+  sendTelegramTyping: vi.fn(),
 }));
 vi.mock("./whatsapp-api.js", () => ({
   sendWhatsappTextMessage: vi.fn(),
+  sendWhatsappPresence: vi.fn(),
 }));
 vi.mock("./database.js", () => ({
   getOwnerInterlocutorId: vi.fn().mockReturnValue(1),
@@ -45,7 +48,7 @@ vi.mock("./allowlist.js", () => ({
 import { handlePrompt, formatUserMessage } from "./agent/index.js";
 import { getMainAgentId, isOwnerIdentity, resolveInterlocutor } from "./database.js";
 import { isInAllowlist, recordRejectedSender } from "./allowlist.js";
-import { sendSignalMessage } from "./signal.js";
+import { sendSignalMessage, sendSignalTyping } from "./signal.js";
 import { sendTelegramMessage } from "./telegram-api.js";
 import { sendWhatsappTextMessage } from "./whatsapp-api.js";
 import { initializeQueue, enqueueMessage, MAX_RETRIES, NOTHING_TO_REPORT } from "./queue.js";
@@ -61,6 +64,7 @@ const mockRecordRejectedSender = vi.mocked(recordRejectedSender);
 const mockSendSignalMessage = vi.mocked(sendSignalMessage);
 const mockSendTelegramMessage = vi.mocked(sendTelegramMessage);
 const mockSendWhatsappTextMessage = vi.mocked(sendWhatsappTextMessage);
+const mockSendSignalTyping = vi.mocked(sendSignalTyping);
 
 // Minimal stubs — the queue only passes these through to handlePrompt, which is mocked.
 const mockAbort = vi.fn();
@@ -91,45 +95,43 @@ describe("processQueue non-retryable 400 error handling", () => {
     expect(mockHandlePrompt).toHaveBeenCalledTimes(1);
   });
 
-  it("sends the error message to the Signal channel on a 400 error", async () => {
+  it.each([
+    {
+      channel: "Signal",
+      source: "signal",
+      sender: "+1234567890",
+      config: stubConfig,
+      sendMock: mockSendSignalMessage,
+      expectedArgs: ["+1234567890", "Something went wrong: orphaned tool_result"],
+    },
+    {
+      channel: "Telegram",
+      source: "telegram",
+      sender: "987654321",
+      config: { ...stubConfig, telegram: { botToken: "bot-token" } } as unknown as Config,
+      sendMock: mockSendTelegramMessage,
+      expectedArgs: ["bot-token", "987654321", "Something went wrong: orphaned tool_result"],
+    },
+    {
+      channel: "WhatsApp",
+      source: "whatsapp",
+      sender: "+1234567890",
+      config: stubConfig,
+      sendMock: mockSendWhatsappTextMessage,
+      expectedArgs: ["+1234567890", "Something went wrong: orphaned tool_result"],
+    },
+  ])("sends the error message to the $channel channel on a 400 error", async ({ source, sender, config, sendMock, expectedArgs }) => {
+    initializeQueue(stubAgent, stubPool, config);
     // Use owner identity so the message bypasses the allowlist gate and reaches handlePrompt.
     mockIsOwnerIdentity.mockReturnValue(true);
     mockHandlePrompt.mockRejectedValueOnce(
       new Error('Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"'),
     );
 
-    await enqueueMessage("hello", "signal", "+1234567890");
+    await enqueueMessage("hello", source, sender);
 
-    expect(mockSendSignalMessage).toHaveBeenCalledOnce();
-    expect(mockSendSignalMessage).toHaveBeenCalledWith("+1234567890", "Something went wrong: orphaned tool_result");
-  });
-
-  it("sends the error message to the Telegram channel on a 400 error", async () => {
-    const configWithTelegram = { ...stubConfig, telegram: { botToken: "bot-token" } } as unknown as Config;
-    initializeQueue(stubAgent, stubPool, configWithTelegram);
-    // Use owner identity so the message bypasses the allowlist gate and reaches handlePrompt.
-    mockIsOwnerIdentity.mockReturnValue(true);
-    mockHandlePrompt.mockRejectedValueOnce(
-      new Error('Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"'),
-    );
-
-    await enqueueMessage("hello", "telegram", "987654321");
-
-    expect(mockSendTelegramMessage).toHaveBeenCalledOnce();
-    expect(mockSendTelegramMessage).toHaveBeenCalledWith("bot-token", "987654321", "Something went wrong: orphaned tool_result");
-  });
-
-  it("sends the error message to the WhatsApp channel on a 400 error", async () => {
-    // Use owner identity so the message bypasses the allowlist gate and reaches handlePrompt.
-    mockIsOwnerIdentity.mockReturnValue(true);
-    mockHandlePrompt.mockRejectedValueOnce(
-      new Error('Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"'),
-    );
-
-    await enqueueMessage("hello", "whatsapp", "+1234567890");
-
-    expect(mockSendWhatsappTextMessage).toHaveBeenCalledOnce();
-    expect(mockSendWhatsappTextMessage).toHaveBeenCalledWith("+1234567890", "Something went wrong: orphaned tool_result");
+    expect(sendMock).toHaveBeenCalledOnce();
+    expect(sendMock).toHaveBeenCalledWith(...expectedArgs);
   });
 
   it("retries when the error does not contain '400 {'", async () => {
@@ -223,119 +225,86 @@ describe("processQueue non-retryable 400 error handling", () => {
     expect(mockInvalidateCredentials).toHaveBeenCalledWith(stubConfig);
   });
 
-  it("resolves (does not reject) after exhausting retries and sends error to source channel", async () => {
+  it.each([
+    {
+      channel: "signal",
+      source: "signal" as string | undefined,
+      sender: "+1234567890" as string | undefined,
+      sendMock: mockSendSignalMessage,
+      expectedArgs: ["+1234567890", "Something went wrong: network timeout"],
+    },
+    {
+      channel: "WhatsApp",
+      source: "whatsapp",
+      sender: "+1234567890",
+      sendMock: mockSendWhatsappTextMessage,
+      expectedArgs: ["+1234567890", "Something went wrong: network timeout"],
+    },
+  ])("resolves (does not reject) after exhausting retries and sends error to $channel channel", async ({ source, sender, sendMock, expectedArgs }) => {
     // Use owner identity so the message bypasses the allowlist gate and reaches handlePrompt.
     mockIsOwnerIdentity.mockReturnValue(true);
     mockHandlePrompt.mockRejectedValue(new Error("network timeout"));
-    mockSendSignalMessage.mockResolvedValue("ok");
 
     vi.useFakeTimers();
-    const resultPromise = enqueueMessage("hello", "signal", "+1234567890");
-    await vi.runAllTimersAsync();
+    const resultPromise = enqueueMessage("hello", source, sender);
+    // Advance a fixed window instead of draining every timer: the typing
+    // indicator's refresh interval would otherwise keep rescheduling itself.
+    await vi.advanceTimersByTimeAsync(30_000 * MAX_RETRIES);
     vi.useRealTimers();
 
     // Must resolve, not reject — no unhandled rejection.
     const result = await resultPromise;
     expect(result).toBe("Something went wrong: network timeout");
     expect(mockHandlePrompt).toHaveBeenCalledTimes(MAX_RETRIES + 1);
-    expect(mockSendSignalMessage).toHaveBeenCalledOnce();
-    expect(mockSendSignalMessage).toHaveBeenCalledWith("+1234567890", "Something went wrong: network timeout");
-  });
-
-  it("resolves (does not reject) after exhausting retries and sends error to WhatsApp channel", async () => {
-    // Use owner identity so the message bypasses the allowlist gate and reaches handlePrompt.
-    mockIsOwnerIdentity.mockReturnValue(true);
-    mockHandlePrompt.mockRejectedValue(new Error("network timeout"));
-    mockSendWhatsappTextMessage.mockResolvedValue(undefined);
-
-    vi.useFakeTimers();
-    const resultPromise = enqueueMessage("hello", "whatsapp", "+1234567890");
-    await vi.runAllTimersAsync();
-    vi.useRealTimers();
-
-    // Must resolve, not reject — no unhandled rejection.
-    const result = await resultPromise;
-    expect(result).toBe("Something went wrong: network timeout");
-    expect(mockHandlePrompt).toHaveBeenCalledTimes(MAX_RETRIES + 1);
-    expect(mockSendWhatsappTextMessage).toHaveBeenCalledOnce();
-    expect(mockSendWhatsappTextMessage).toHaveBeenCalledWith("+1234567890", "Something went wrong: network timeout");
+    expect(sendMock).toHaveBeenCalledOnce();
+    expect(sendMock).toHaveBeenCalledWith(...expectedArgs);
   });
 });
 
 describe("parseProviderErrorMessage", () => {
-  it("extracts the message field from a 400 provider error JSON", () => {
-    const raw = 'Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"';
-    expect(parseProviderErrorMessage(raw)).toBe("orphaned tool_result");
+  it.each([
+    [
+      'Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"',
+      "orphaned tool_result",
+    ],
+    [
+      'Agent error: "429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit."}}"',
+      "This request would exceed your account's rate limit.",
+    ],
+  ])("extracts the message field from a provider error JSON (%#)", (raw, expected) => {
+    expect(parseProviderErrorMessage(raw)).toBe(expected);
   });
 
-  it("extracts the message field from a 429 provider error JSON", () => {
-    const raw = 'Agent error: "429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit."}}"';
-    expect(parseProviderErrorMessage(raw)).toBe("This request would exceed your account's rate limit.");
-  });
-
-  it("falls back to the raw error string when JSON is malformed", () => {
-    const raw = "Agent error: not json at all";
-    expect(parseProviderErrorMessage(raw)).toBe(raw);
-  });
-
-  it("falls back to the raw error string when the error object has no message field", () => {
-    const raw = 'Agent error: "400 {"type":"error","error":{"type":"invalid_request_error"}}"';
+  it.each([
+    ["Agent error: not json at all"],
+    ['Agent error: "400 {"type":"error","error":{"type":"invalid_request_error"}}"'],
+  ])("falls back to the raw error string (%#)", (raw) => {
     expect(parseProviderErrorMessage(raw)).toBe(raw);
   });
 });
 
 describe("message routing", () => {
-  it("routes CLI messages (no source) to the owner conversation", async () => {
-    await enqueueMessage("hello");
+  it.each([
+    { label: "CLI messages (no source)", message: "hello", source: undefined, attachments: undefined, senderLabel: "owner" },
+    { label: "cron messages", message: "reminder", source: "cron", attachments: undefined, senderLabel: "cron" },
+    { label: "coder messages", message: "task done", source: "coder", attachments: undefined, senderLabel: "coder" },
+    {
+      label: "upload messages",
+      message: undefined,
+      source: "upload",
+      attachments: [{ storedPath: "/tmp/upload-abc.jpg", originalFilename: "photo.jpg", mimeType: "image/jpeg", size: 1024 }],
+      senderLabel: "upload",
+    },
+    { label: "plugin:* messages", message: "result", source: "plugin:myplugin", attachments: undefined, senderLabel: "plugin:myplugin" },
+  ])("routes $label to the owner conversation", async ({ message, source, attachments, senderLabel }) => {
+    await enqueueMessage(message, source, undefined, attachments);
 
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
     const routingArg = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
     expect(routingArg.isMainAgent).toBe(true);
     expect(routingArg.agentId).toBe(1);
-    expect(routingArg.senderLabel).toBe("owner");
-    // resolveInterlocutor should not be called for CLI messages.
-    expect(mockResolveInterlocutor).not.toHaveBeenCalled();
-  });
-
-  it("routes cron messages to the owner conversation", async () => {
-    await enqueueMessage("reminder", "cron", undefined);
-
-    expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    const routingArg = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
-    expect(routingArg.isMainAgent).toBe(true);
-    expect(routingArg.senderLabel).toBe("cron");
-    expect(mockResolveInterlocutor).not.toHaveBeenCalled();
-  });
-
-  it("routes coder messages to the owner conversation", async () => {
-    await enqueueMessage("task done", "coder", undefined);
-
-    expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    const routingArg = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
-    expect(routingArg.isMainAgent).toBe(true);
-    expect(routingArg.senderLabel).toBe("coder");
-    expect(mockResolveInterlocutor).not.toHaveBeenCalled();
-  });
-
-  it("routes upload messages to the owner conversation", async () => {
-    const attachment = { storedPath: "/tmp/upload-abc.jpg", originalFilename: "photo.jpg", mimeType: "image/jpeg", size: 1024 };
-    await enqueueMessage(undefined, "upload", undefined, [attachment]);
-
-    expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    const routingArg = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
-    expect(routingArg.isMainAgent).toBe(true);
-    expect(routingArg.agentId).toBe(1);
-    expect(routingArg.senderLabel).toBe("upload");
-    expect(mockResolveInterlocutor).not.toHaveBeenCalled();
-  });
-
-  it("routes plugin:* messages to the owner conversation", async () => {
-    await enqueueMessage("result", "plugin:myplugin", undefined);
-
-    expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    const routingArg = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
-    expect(routingArg.isMainAgent).toBe(true);
-    expect(routingArg.senderLabel).toBe("plugin:myplugin");
+    expect(routingArg.senderLabel).toBe(senderLabel);
+    // resolveInterlocutor should not be called for internal sources.
     expect(mockResolveInterlocutor).not.toHaveBeenCalled();
   });
 
@@ -358,6 +327,7 @@ describe("message routing", () => {
       identityId: 10,
       agentId: 5,
       isOwner: false,
+      mentionsOnly: false,
       displayName: "Alice",
     });
 
@@ -396,6 +366,89 @@ describe("message routing", () => {
     expect(mockRecordRejectedSender).not.toHaveBeenCalled();
   });
 
+  it("drops a signal message from a mentions-only interlocutor when it does not address the bot", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Group chat",
+      mentionsOnly: true,
+    });
+
+    const result = await enqueueMessage("chatter", "signal", "group.abc123");
+
+    expect(result).toBe("");
+    expect(mockHandlePrompt).not.toHaveBeenCalled();
+    // The mentions-only gate is a quiet feature, not a rejected sender.
+    expect(mockRecordRejectedSender).not.toHaveBeenCalled();
+  });
+
+  it("delivers a signal message from a mentions-only interlocutor when it addresses the bot", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Group chat",
+      mentionsOnly: true,
+    });
+
+    await enqueueMessage("hey bot", "signal", "group.abc123", undefined, undefined, undefined, undefined, true);
+
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
+  it("delivers a telegram message from a mentions-only interlocutor when it addresses the bot", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Group chat",
+      mentionsOnly: true,
+    });
+
+    await enqueueMessage("hey bot", "telegram", "-100", undefined, undefined, undefined, undefined, true);
+
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
+  it("ignores mentions_only on sources that cannot detect a mention", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Alice",
+      mentionsOnly: true,
+    });
+
+    await enqueueMessage("hi", "email", "alice@example.com");
+
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
+  it("delivers unflagged group messages regardless of addressedToBot", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Group chat",
+      mentionsOnly: false,
+    });
+
+    await enqueueMessage("chatter", "signal", "group.abc123");
+
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
   it("passes participant through to handlePrompt and does not pass senderLabel", async () => {
     mockIsInAllowlist.mockReturnValue(true);
     mockResolveInterlocutor.mockResolvedValue({
@@ -403,6 +456,7 @@ describe("message routing", () => {
       identityId: 10,
       agentId: 5,
       isOwner: false,
+      mentionsOnly: false,
       displayName: "Group chat",
     });
 
@@ -476,6 +530,56 @@ describe("message routing", () => {
   });
 });
 
+describe("typing indicator", () => {
+  it("stops the indicator when the turn fails", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    mockHandlePrompt.mockRejectedValueOnce(
+      new Error('Agent error: "400 {"type":"error","error":{"type":"invalid_request_error","message":"orphaned tool_result"}}"'),
+    );
+
+    await enqueueMessage("hello", "signal", "+1234567890");
+
+    // The clear is enqueued behind the show on the indicator's serial chain, so
+    // give the fire-and-forget chain a tick to run it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The start call must be paired with a stop even though the turn threw, or
+    // the contact would see the bot typing forever.
+    expect(mockSendSignalTyping.mock.calls).toEqual([
+      ["+1234567890", false],
+      ["+1234567890", true],
+    ]);
+  });
+
+  it("does not start the indicator for a group message that does not address the bot", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 5,
+      isOwner: false,
+      displayName: "Group chat",
+      mentionsOnly: false,
+    });
+
+    await enqueueMessage(
+      "chatter",
+      "signal",
+      "group.abc123",
+      undefined,
+      undefined,
+      { id: "42", name: "Alice" },
+      "The Group",
+      false,
+    );
+
+    // The group is still answered, but unaddressed chatter must not show the bot
+    // typing to every member.
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+    expect(mockSendSignalTyping).not.toHaveBeenCalled();
+  });
+});
+
 describe("/stop command", () => {
   it("returns 'Aborted.' immediately when agent is idle and does not enqueue", async () => {
     const result = await enqueueMessage("/stop");
@@ -513,6 +617,114 @@ describe("/stop command", () => {
     const promptResult = await promptPromise;
     expect(promptResult).toBe("Aborted.");
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
+  it("aborts the running turn for the owner's /stop from a direct chat on a channel", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    mockHandlePrompt.mockImplementationOnce(
+      () => new Promise<string>((_, reject) => {
+        mockAbort.mockImplementationOnce(() => {
+          reject(new AbortError());
+        });
+      }),
+    );
+
+    const promptPromise = enqueueMessage("hello");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const stopResult = await enqueueMessage("/stop", "telegram", "+1111111111");
+    expect(stopResult).toBe("Aborted.");
+    expect(mockAbort).toHaveBeenCalledOnce();
+
+    const promptResult = await promptPromise;
+    expect(promptResult).toBe("Aborted.");
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
+  it("does not abort for a non-owner direct sender's /stop and queues it as text", async () => {
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 1,
+      isOwner: false,
+      mentionsOnly: false,
+      displayName: "Alice",
+    });
+    mockHandlePrompt.mockImplementationOnce(
+      () => new Promise<string>((resolve) => {
+        setTimeout(() => resolve("done"), 10);
+      }),
+    );
+
+    const promptPromise = enqueueMessage("hello", "signal", "+9876543210");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const stopPromise = enqueueMessage("/stop", "signal", "+9876543210");
+    expect(mockAbort).not.toHaveBeenCalled();
+
+    await promptPromise;
+    expect(await stopPromise).toBe("");
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][2]).toBe("/stop");
+  });
+
+  it("does not abort for a non-owner group participant's /stop and queues it as text", async () => {
+    const participant = { id: "99", name: "Alice" };
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 1,
+      isOwner: false,
+      mentionsOnly: false,
+      displayName: "Alice",
+    });
+    mockHandlePrompt.mockImplementationOnce(
+      () => new Promise<string>((resolve) => {
+        setTimeout(() => resolve("done"), 10);
+      }),
+    );
+
+    const promptPromise = enqueueMessage("hello", "signal", "group.abc123", undefined, undefined, participant);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const stopPromise = enqueueMessage("/stop", "signal", "group.abc123", undefined, undefined, participant);
+    expect(mockAbort).not.toHaveBeenCalled();
+
+    await promptPromise;
+    expect(await stopPromise).toBe("");
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][2]).toBe("/stop");
+  });
+
+  it("aborts the running turn when the owner sends /stop as a group participant", async () => {
+    mockIsOwnerIdentity.mockImplementation(
+      (_source: string, identifier: string) => identifier === "+1111111111" || identifier === "42",
+    );
+    mockHandlePrompt.mockImplementationOnce(
+      () => new Promise<string>((_, reject) => {
+        mockAbort.mockImplementationOnce(() => {
+          reject(new AbortError());
+        });
+      }),
+    );
+
+    const promptPromise = enqueueMessage("hello", "signal", "+1111111111");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const stopResult = await enqueueMessage(
+      "/stop",
+      "signal",
+      "group.abc123",
+      undefined,
+      undefined,
+      { id: "42", name: "Owner" },
+    );
+    expect(stopResult).toBe("Aborted.");
+    expect(mockAbort).toHaveBeenCalledOnce();
+
+    await promptPromise;
   });
 });
 
@@ -586,6 +798,7 @@ describe("steering", () => {
       identityId: 10,
       agentId: 1,
       isOwner: false,
+      mentionsOnly: false,
       displayName: "Alice",
     });
     mockHandlePrompt.mockResolvedValue("done");
@@ -621,6 +834,7 @@ describe("steering", () => {
       identityId: 10,
       agentId: 2,
       isOwner: false,
+      mentionsOnly: false,
       displayName: "Alice",
     });
     mockHandlePrompt.mockImplementationOnce(
@@ -722,6 +936,7 @@ describe("subagent final message forwarding", () => {
       identityId: 10,
       agentId: 5,
       isOwner: false,
+      mentionsOnly: false,
       displayName: "Alice",
     });
     mockHandlePrompt.mockResolvedValueOnce("reply for Alice").mockResolvedValueOnce("ack");

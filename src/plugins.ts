@@ -19,14 +19,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export type PluginConfigFieldType = "secret" | "text" | "boolean" | "number" | "select";
+
 export interface PluginConfigFieldSchema {
   description: string;
   required: boolean;
+  type: PluginConfigFieldType;
+  options?: string[];
+}
+
+function resolveConfigFieldType(rawType: unknown): PluginConfigFieldType {
+  if (rawType === "text" || rawType === "boolean" || rawType === "number" || rawType === "select") {
+    return rawType;
+  }
+  // Defence in depth: the plugin-runner already resolves unknown types to
+  // secret, so anything unexpected here must be treated as secret too.
+  return "secret";
+}
+
+function resolveConfigFieldOptions(rawOptions: unknown): string[] | null {
+  if (
+    Array.isArray(rawOptions) &&
+    rawOptions.length > 0 &&
+    // An empty option would collide with the "not set" placeholder.
+    rawOptions.every((option) => typeof option === "string" && option.length > 0)
+  ) {
+    return rawOptions as string[];
+  }
+  return null;
 }
 
 export interface PluginConfigProxyResponse {
   schema: Record<string, PluginConfigFieldSchema>;
   set: Record<string, boolean>;
+  values: Record<string, unknown>;
 }
 
 export async function handlePluginsListRequest(
@@ -54,8 +80,10 @@ export async function handlePluginDetailRequest(
 
 // The plugin-runner returns config values that may contain secrets. The browser
 // must never receive them: this proxy rewrites the response to report, per key,
-// only whether a value is set, plus the (non-secret) manifest schema. The
-// configure endpoint still accepts values and merges them server-side.
+// only whether a value is set, plus the (non-secret) manifest schema. Fields
+// whose resolved type is not `secret` are explicitly non-sensitive, so their
+// saved values are included for editing in the settings UI. The configure
+// endpoint still accepts values and merges them server-side.
 export async function handlePluginConfigRequest(
   response: http.ServerResponse,
   pluginName: string,
@@ -89,27 +117,45 @@ export async function handlePluginConfigRequest(
   }
 
   const schemaSource = isRecord(parsed) && isRecord(parsed["schema"]) ? parsed["schema"] : {};
-  const values = isRecord(parsed) && isRecord(parsed["values"]) ? parsed["values"] : {};
+  const valuesSource = isRecord(parsed) && isRecord(parsed["values"]) ? parsed["values"] : {};
 
-  // Rebuild the schema from known, non-secret fields only. In particular, drop
-  // the manifest's `default`, which may in principle hold a sensitive value.
+  // Rebuild the schema from known fields only. In particular, drop the
+  // manifest's `default`, which may in principle hold a sensitive value. The
+  // plugin-runner resolves the legacy `secret` flag to a `type` before sending
+  // this, but an unknown or malformed type is downgraded to secret here too.
   const schema: Record<string, PluginConfigFieldSchema> = {};
   for (const [key, entry] of Object.entries(schemaSource)) {
     if (!isRecord(entry)) {
       continue;
     }
-    schema[key] = {
+    let type = resolveConfigFieldType(entry["type"]);
+    const options = type === "select" ? resolveConfigFieldOptions(entry["options"]) : null;
+    // A select without usable options cannot be rendered as a drop-down.
+    if (type === "select" && options === null) {
+      type = "secret";
+    }
+    const field: PluginConfigFieldSchema = {
       description: typeof entry["description"] === "string" ? entry["description"] : "",
       required: entry["required"] === true,
+      type,
     };
+    if (type === "select" && options !== null) {
+      field.options = options;
+    }
+    schema[key] = field;
   }
 
   const set: Record<string, boolean> = {};
+  const values: Record<string, unknown> = {};
   for (const key of Object.keys(schema)) {
-    set[key] = Object.prototype.hasOwnProperty.call(values, key);
+    const isSet = Object.prototype.hasOwnProperty.call(valuesSource, key);
+    set[key] = isSet;
+    if (isSet && schema[key].type !== "secret") {
+      values[key] = valuesSource[key];
+    }
   }
 
-  const result: PluginConfigProxyResponse = { schema, set };
+  const result: PluginConfigProxyResponse = { schema, set, values };
   response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   response.end(JSON.stringify(result));
 }
@@ -216,7 +262,7 @@ function buildPluginsContent(): string {
     <h1 class="sb-h1">Plugins</h1>
     <p>Plugins give Stavrobot tools. Install one from a git repository or add an MCP server.</p>
   </div>
-  <div style="display: flex; flex-direction: column; gap: 16px; width: 560px">
+  <div style="display: flex; flex-direction: column; gap: 16px; flex: 1 1 560px">
     <form style="display: flex; flex-direction: column; gap: 8px" data-install-form>
       <div class="sb-input-row">
         <label for="install-url" class="sb-sr">Git repository URL</label>
@@ -304,6 +350,7 @@ function buildPluginsContent(): string {
   // reopened in the meantime keep a fresh marker.
   var detailHistoryPending = false;
   var detailHistoryReopened = false;
+  var listScrollY = 0;
 
   var listBody = document.querySelector("[data-list-body]");
   var countBadge = document.querySelector("[data-count-badge]");
@@ -450,10 +497,64 @@ function buildPluginsContent(): string {
     return '<span class="sb-status is-on sb-small"><span class="sb-dot sb-dot-on"></span>Configured</span>';
   }
 
-  function configFieldHtml(key, field, isSet) {
+  function configValueText(value) {
+    return typeof value === "string" ? value : JSON.stringify(value);
+  }
+
+  function configFieldType(field) {
+    var type = field ? field.type : null;
+    if (type === "text" || type === "boolean" || type === "number" || type === "select") {
+      return type;
+    }
+    return "secret";
+  }
+
+  function configFieldHtml(key, field, isSet, value) {
+    var type = configFieldType(field);
     var requiredBadge = field.required ? '<span class="sb-req">Required</span>' : '<span class="sb-opt">(optional)</span>';
     var hint = field.description ? '<span class="sb-hint">' + esc(field.description) + "</span>" : "";
     var label = esc(key) + " " + requiredBadge;
+    var errorId = "cfge-" + esc(key);
+    var invalid = Boolean(field.required) && !isSet;
+    var invalidClass = invalid ? " is-invalid" : "";
+    var invalidAttributes = invalid ? ' aria-invalid="true" aria-describedby="' + errorId + '"' : "";
+    var errorHtml = invalid ? '<span id="' + errorId + '" class="sb-field-error">' + ERROR_SM + "Required. The plugin does not work until this is set.</span>" : "";
+    if (type === "text" || type === "number") {
+      return '<div class="sb-field" data-field="' + esc(key) + '">'
+        + '<label for="cfg-' + esc(key) + '">' + label + "</label>"
+        + '<input id="cfg-' + esc(key) + '" class="sb-input sb-mono' + invalidClass + '" type="' + type + '" data-config-input="' + esc(key) + '"'
+        + (type === "number" ? ' step="any"' : "")
+        + ' value="' + esc(isSet ? configValueText(value) : "") + '"'
+        + invalidAttributes
+        + ' placeholder="' + esc(field.description) + '">'
+        + errorHtml + hint + "</div>";
+    }
+    if (type === "boolean") {
+      return '<div class="sb-field" data-field="' + esc(key) + '">'
+        + '<label class="sb-check"><input class="sb-checkbox" type="checkbox" data-config-input="' + esc(key) + '"'
+        + (isSet && value === true ? " checked" : "")
+        + invalidAttributes + "><span>" + label + "</span></label>"
+        + errorHtml + hint + "</div>";
+    }
+    if (type === "select") {
+      var options = Array.isArray(field.options) ? field.options : [];
+      var currentValue = isSet && typeof value === "string" ? value : "";
+      var optionHtml = "";
+      // An unset or stale value must not silently select the first option.
+      if (options.indexOf(currentValue) === -1) {
+        optionHtml += '<option value="" selected>Not set</option>';
+      }
+      for (var optionIndex = 0; optionIndex < options.length; optionIndex++) {
+        optionHtml += '<option value="' + esc(options[optionIndex]) + '"'
+          + (options[optionIndex] === currentValue ? " selected" : "") + ">"
+          + esc(options[optionIndex]) + "</option>";
+      }
+      return '<div class="sb-field" data-field="' + esc(key) + '">'
+        + '<label for="cfg-' + esc(key) + '">' + label + "</label>"
+        + '<div class="sb-select-wrap"><select id="cfg-' + esc(key) + '" class="sb-input' + invalidClass + '" data-config-input="' + esc(key) + '"'
+        + invalidAttributes + ">" + optionHtml + "</select>" + SELECT_CHEV + "</div>"
+        + errorHtml + hint + "</div>";
+    }
     if (isSet) {
       return '<div class="sb-field" data-field="' + esc(key) + '">'
         + '<span class="sb-field-label">' + label + "</span>"
@@ -463,12 +564,11 @@ function buildPluginsContent(): string {
         + hint + "</div>";
     }
     if (field.required) {
-      var errorId = "cfge-" + esc(key);
       return '<div class="sb-field" data-field="' + esc(key) + '">'
         + '<label for="cfg-' + esc(key) + '">' + label + "</label>"
-        + '<input id="cfg-' + esc(key) + '" class="sb-input sb-mono is-invalid" type="text" data-config-input="' + esc(key) + '" placeholder="Not set: ' + esc(field.description) + '" aria-invalid="true" aria-describedby="' + errorId + '">'
-        + '<span id="' + errorId + '" class="sb-field-error">' + ERROR_SM + "Required. The plugin does not work until this is set.</span>"
-        + "</div>";
+        + '<input id="cfg-' + esc(key) + '" class="sb-input sb-mono is-invalid" type="text" data-config-input="' + esc(key) + '" placeholder="Not set: ' + esc(field.description) + '"'
+        + invalidAttributes + ">"
+        + errorHtml + "</div>";
     }
     return '<div class="sb-field" data-field="' + esc(key) + '">'
       + '<span class="sb-field-label">' + label + "</span>"
@@ -481,16 +581,17 @@ function buildPluginsContent(): string {
   function settingsSectionHtml(plugin) {
     var schema = plugin.schema || {};
     var set = plugin.set || {};
+    var values = plugin.values || {};
     var fields = "";
     for (var key in schema) {
       if (Object.prototype.hasOwnProperty.call(schema, key)) {
-        fields += configFieldHtml(key, schema[key], Boolean(set[key]));
+        fields += configFieldHtml(key, schema[key], Boolean(set[key]), values[key]);
       }
     }
     return '<div class="sb-detail-sec" data-settings-section>'
       + '<div class="sb-sec-h"><h3 class="sb-h3">Settings</h3>' + settingsStatusHtml(plugin) + "</div>"
       + fields
-      + '<div class="sb-controls-row"><button class="sb-btn sb-btn-primary" type="button" data-save-settings disabled>Save settings</button><span class="sb-hint">Saved values are never shown again. Use Replace to change one.</span></div>'
+      + '<div class="sb-controls-row"><button class="sb-btn sb-btn-primary" type="button" data-save-settings disabled>Save settings</button><span class="sb-hint">Secret values are never shown again. Use Replace to change one.</span></div>'
       + "</div>";
   }
 
@@ -678,6 +779,9 @@ function buildPluginsContent(): string {
   function selectPlugin(name, focusItem) {
     state.selectedName = name;
     if (mobileQuery.matches) {
+      if (!state.mobileShowDetail) {
+        listScrollY = window.scrollY;
+      }
       state.mobileShowDetail = true;
     }
     renderList();
@@ -689,6 +793,14 @@ function buildPluginsContent(): string {
       } else {
         pushDetailHistory();
       }
+    }
+    // On mobile the detail replaces the list in the same window scroll, so
+    // without this it opens at the list's offset (often clamped to the bottom).
+    // This must run after the history push: the browser saves the scroll
+    // position of the entry being left and restores it on back, so scrolling
+    // first would make back restore the top instead of the list position.
+    if (mobileQuery.matches) {
+      window.scrollTo(0, 0);
     }
     if (focusItem) {
       var item = listBody.querySelector('[data-name="' + name + '"]');
@@ -702,6 +814,7 @@ function buildPluginsContent(): string {
     state.mobileShowDetail = false;
     renderList();
     updateView();
+    window.scrollTo(0, listScrollY);
   }
 
   function isDetailHistoryCurrent() {
@@ -748,6 +861,7 @@ function buildPluginsContent(): string {
     if (config.ok && config.data && typeof config.data === "object") {
       plugin.schema = config.data.schema || {};
       plugin.set = config.data.set || {};
+      plugin.values = config.data.values || {};
     }
     return plugin;
   }
@@ -777,6 +891,7 @@ function buildPluginsContent(): string {
         tools: detail.tools || [],
         schema: config.schema || {},
         set: config.set || {},
+        values: config.values || {},
       });
     }
     state.plugins = loaded;
@@ -1097,13 +1212,35 @@ function buildPluginsContent(): string {
     var config = {};
     var hasEdited = false;
     for (var i = 0; i < inputs.length; i++) {
-      if (inputs[i]._edited === true) {
-        config[inputs[i].getAttribute("data-config-input")] = inputs[i].value;
-        hasEdited = true;
+      if (inputs[i]._edited !== true) {
+        continue;
       }
+      var configKey = inputs[i].getAttribute("data-config-input");
+      var field = plugin.schema ? plugin.schema[configKey] : null;
+      var type = configFieldType(field);
+      if (type === "boolean") {
+        config[configKey] = inputs[i].checked;
+      } else if (type === "number") {
+        // An empty number input is not a number; send null so the plugin-runner
+        // rejects it with the same 400 it uses for any other wrong type.
+        config[configKey] = inputs[i].value.trim() === "" ? null : Number(inputs[i].value);
+      } else if (type === "select") {
+        if (inputs[i].value === "") {
+          continue;
+        }
+        config[configKey] = inputs[i].value;
+      } else {
+        config[configKey] = inputs[i].value;
+      }
+      hasEdited = true;
     }
     if (!hasEdited) {
       return;
+    }
+    var saveButtons = detailCard.querySelectorAll("[data-save-settings]");
+    setButtonBusy(saveButtons, "Saving...");
+    for (var j = 0; j < inputs.length; j++) {
+      inputs[j].disabled = true;
     }
     setDetailFeedback("Saving...", null);
     try {
@@ -1113,9 +1250,13 @@ function buildPluginsContent(): string {
         body: JSON.stringify({ name: plugin.name, config: config }),
       });
       if (result.ok) {
+        plugin.values = plugin.values || {};
         for (var key in config) {
           if (Object.prototype.hasOwnProperty.call(config, key)) {
             plugin.set[key] = true;
+            if (plugin.schema && plugin.schema[key] && configFieldType(plugin.schema[key]) !== "secret") {
+              plugin.values[key] = config[key];
+            }
           }
         }
         renderList();
@@ -1127,6 +1268,13 @@ function buildPluginsContent(): string {
       }
     } catch (error) {
       setDetailFeedback("Could not reach the server.", false);
+    } finally {
+      // On success the detail view has been re-rendered, so these nodes are
+      // detached and restoring them is harmless.
+      restoreButtons(saveButtons);
+      for (var k = 0; k < inputs.length; k++) {
+        inputs[k].disabled = false;
+      }
     }
   }
 
@@ -1394,6 +1542,11 @@ function buildPluginsContent(): string {
     if (target.matches("[data-select-all]")) {
       toggleSelectAll(target.checked);
       updatePermCount();
+      return;
+    }
+    if (target.matches("[data-config-input]")) {
+      target._edited = true;
+      updateSettingsDirty();
       return;
     }
     if (target.matches("[data-tool]")) {

@@ -72,11 +72,13 @@ The app supports two authentication modes: API key or OAuth.
 
 The `coder` container is optional (needed only for the self-programming feature). By default it uses Claude Code with subscription auth (OAuth), separate from the main app's API key. To use an Anthropic-compatible API endpoint instead, set both `[coder].apiKey` and `[coder].baseUrl` in `config.toml`; Claude Code then uses them as `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. The top-level `apiKey`/`baseUrl` only configure the main app's model and never affect the coder. Setting only one of the two `[coder]` keys is a startup error.
 
+The interactive OAuth login below expires after a while, and every coding task then fails until you log in again. To avoid that, run `claude setup-token` (in the coder container or on any machine with Claude Code) and set the printed token as `[coder].oauthToken`. Claude Code then uses it as `CLAUDE_CODE_OAUTH_TOKEN`, and you can skip steps 3 and 4. `oauthToken` can't be combined with `[coder].apiKey`/`[coder].baseUrl`.
+
 Docker Compose profiles are comma-separated, so you can combine them (e.g. `COMPOSE_PROFILES=signal,coder`).
 
 1. Set `COMPOSE_PROFILES` in your `.env` file to include `coder` (e.g. `COMPOSE_PROFILES=coder`, or `COMPOSE_PROFILES=signal,coder` if you are also using Signal).
 2. Start the containers: `docker compose --profile coder up --build`
-3. Log in (skip this and the next step if you set `[coder].apiKey`/`[coder].baseUrl`): `docker compose exec -u coder coder claude` (it will prompt you to log in if you haven't).
+3. Log in (skip this and the next step if you set `[coder].oauthToken` or `[coder].apiKey`/`[coder].baseUrl`): `docker compose exec -u coder coder claude` (it will prompt you to log in if you haven't).
 4. Follow the browser-based OAuth flow.
 5. Set `[coder].model` in your config to a Claude Code model alias (`sonnet`, `opus`, or `haiku`).
 
@@ -194,7 +196,8 @@ Request body is a JSON object (maximum 25 MB) with these fields. At least one of
 Routing by `source`:
 
 - Absent, or one of `cli`, `cron`, `coder`, `upload`, or `plugin:<name>`: goes to the
-  main agent as a message from you.
+  main agent as a message from you. Separately, the scheduler enqueues fired cron entries
+  directly to the entry's current owner agent.
 - `signal`, `telegram`, `whatsapp`, `email`: `sender` is required. If it matches one of
   your identities in `[owner]`, the message goes to the main agent. Otherwise the sender
   must be in the allowlist and be assigned to an agent as an interlocutor; if not, the
@@ -204,8 +207,11 @@ Routing by `source`:
 
 Two special cases:
 
-- If the message is exactly `/stop`, the running agent turn is aborted. Nothing is queued.
-  A synchronous request receives `Aborted.`.
+- If the message is exactly `/stop` and it is yours, the running agent turn is aborted.
+  Nothing is queued. A synchronous request receives `Aborted.`. A `/stop` is yours when
+  the call has no `source`, when `sender` matches one of your identities in `[owner]`, or
+  when the `participant` of a group message does. A `/stop` from anyone else, or with any
+  other `source`, is treated as ordinary text.
 - If the agent is busy with one of your messages and another message from you arrives, the
   new message is injected into the running turn instead of being queued. A synchronous
   steering request receives `Message received, steering the current request.` The agent's
@@ -214,10 +220,10 @@ Two special cases:
 
 Response: with `async` omitted or set to `false`, `200` with
 `{"response": "<agent reply>"}`. With `async: true`, the response is `202` with
-`{"accepted":true}`; it follows the same enqueue path, preserving routing, `/stop`, and
-owner steering behavior, but no agent reply is returned to that request. For synchronous
-calls, a dropped message (unknown sender on a gated channel) also returns `200`, with an
-empty `response` string.
+`{"accepted":true}`; it follows the same enqueue path, preserving routing, the
+owner-only `/stop` command, and owner steering behavior, but no agent reply is returned
+to that request. For synchronous calls, a dropped message (unknown sender on a gated
+channel) also returns `200`, with an empty `response` string.
 
 The acknowledgement confirms submission to the in-memory queue, not eventual completion.
 Queued work is lost if the app restarts before processing it, and any later enqueue
@@ -303,9 +309,11 @@ These proxy to the plugin runner. Bodies are JSON.
 - `GET /api/settings/plugins/list`: all installed plugins.
 - `GET /api/settings/plugins/<name>/detail`: one plugin's manifest.
 - `GET /api/settings/plugins/<name>/config`: the plugin's configuration **without its
-  values**. Returns `{ "schema", "set" }`, where `schema` maps each key to its description
-  and whether it is required, and `set` maps each key to whether a value is stored. The
-  values themselves are never sent to the browser.
+  secret values**. Returns `{ "schema", "set", "values" }`. `schema` maps each key to
+  its description, whether it is required, and its resolved `type` (`secret`, `text`,
+  `boolean`, `number`, or `select`; selects also include `options`). `set` maps each key
+  to whether a value is stored. `values` contains saved values only for non-secret
+  types; secret values are never sent to the browser.
 - `POST /api/settings/plugins/install`: body `{ "url": "<git url>" }`.
 - `POST /api/settings/plugins/add-mcp`: body `{ "name", "description", "server" }`; adds an
   MCP server as a plugin. `server` is the spec object described below.
@@ -422,6 +430,12 @@ To set up a group:
    subagent for the group, exactly as you would for an individual.
 
 The group ID is Telegram's negative chat ID or Signal's opaque group ID.
+
+A group interlocutor can be marked mentions only, in which case the bot only acts on
+messages that mention it or reply to one of its messages; everything else is dropped
+silently. This only works on Signal and Telegram, and it applies to your own messages in
+the group too, except `/stop`, which always works when you send it. It is a cost-saving
+feature rather than a security boundary.
 
 Telegram groups need extra setup: a bot only receives every message if its privacy mode
 is disabled (talk to @BotFather and turn off Group Privacy) or if the bot is an
